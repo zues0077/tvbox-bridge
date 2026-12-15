@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TVBox Bridge · 源调试</title>
+  <link rel="stylesheet" href="/css/styles.css?v=20261107-live" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">TV</span>
+      <div>
+        <h1>TVBox Bridge</h1>
+        <p>TVBox / CatVod 解析桥 · 点播与直播源调试</p>
+      </div>
+    </div>
+    <div class="config-row">
+      <input id="configUrl" type="text" spellcheck="false"
+        placeholder="TVBox 配置地址 / 多仓地址" />
+      <input id="apiToken" class="token-input" type="password" spellcheck="false"
+        placeholder="API Token（服务端开启鉴权时填写）" autocomplete="off" />
+      <button id="loadConfig" class="primary">加载配置</button>
+    </div>
+  </header>
+
+  <div id="depotBar" class="depot-bar hidden">
+    <span>多仓清单：</span>
+    <select id="depotSelect"></select>
+    <button id="loadDepot" class="primary small">加载选中仓库</button>
+  </div>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <nav class="debug-modes" aria-label="调试类型">
+        <button id="vodMode" class="active" type="button" aria-pressed="true" aria-controls="vodPanel">点播</button>
+        <button id="liveMode" type="button" aria-pressed="false" aria-controls="livePanel">直播 <span id="liveCount">(0)</span></button>
+      </nav>
+      <div id="vodSidebar">
+      <div class="side-head">
+        <h2>站点</h2>
+        <button id="refreshSites" title="重新读取站点">↻</button>
+      </div>
+      <input id="siteFilter" class="site-filter" type="text" placeholder="筛选站点…" />
+      <button id="biliOnlyToggle" class="small site-quick-filter" type="button" aria-pressed="false" title="只显示配置中 csp_Bili 的站点">B站源（0）</button>
+      <div id="siteList" class="site-list">
+        <div class="hint">先加载配置</div>
+      </div>
+      </div>
+      <div id="liveSidebar" class="hidden">
+        <div class="side-head"><h2>直播源</h2><button id="refreshLives" type="button" title="重新读取直播源">↻</button></div>
+        <input id="liveSourceFilter" class="site-filter" type="search" placeholder="筛选直播源…" aria-label="筛选直播源" />
+        <div id="liveSourceList" class="site-list"><div class="hint">先加载配置</div></div>
+      </div>
+    </aside>
+
+    <section class="content">
+      <div id="vodPanel">
+      <div class="content-head">
+        <div class="current">
+          <h2 id="siteTitle">未选择站点</h2>
+          <span id="siteMeta" class="muted"></span>
+        </div>
+        <div class="search-row">
+          <select id="searchScope" aria-label="搜索范围">
+            <option value="all">全部来源</option>
+            <option value="current">当前来源</option>
+          </select>
+          <input id="searchInput" type="text" placeholder="在全部来源搜索片名…" aria-label="搜索片名" />
+          <button id="searchBtn" class="primary small">搜索</button>
+        </div>
+      </div>
+
+      <div id="statusLine" class="status-line"></div>
+      <div id="searchProgress" class="search-progress hidden">
+        <span id="searchProgressText"></span>
+        <button id="stopSearch" class="small" type="button">停止搜索</button>
+      </div>
+      <div id="categoryBar" class="category-bar"></div>
+      <div id="loginConfigPanel" class="login-config-panel hidden">
+        <p id="loginConfigNote" class="muted"></p>
+        <button id="biliCookieBtn" class="small hidden" type="button">B站 Cookie</button>
+        <button id="netdiskLoginBtn" class="small hidden" type="button">选择网盘并登录</button>
+      </div>
+      <div id="grid" class="grid">
+        <div class="empty">选择左侧站点后加载首页</div>
+      </div>
+      <div id="pager" class="pager hidden">
+        <button id="prevPage">上一页</button>
+        <span id="pageInfo"></span>
+        <button id="nextPage">下一页</button>
+      </div>
+      </div>
+      <div id="livePanel" class="hidden">
+        <div class="content-head"><div class="current"><h2 id="liveTitle">请选择直播源</h2><span id="liveMeta" class="muted"></span></div></div>
+        <div class="live-load-row">
+          <input id="liveUrl" type="text" spellcheck="false" placeholder="直播清单或本地代理地址" aria-label="直播清单地址" />
+          <button id="loadLive" class="primary" type="button" disabled>读取清单</button>
+          <button id="cancelLive" type="button" class="hidden">取消</button>
+        </div>
+        <div id="liveStatus" class="status-line" role="status">选择左侧直播源，再读取频道清单</div>
+        <div class="live-filters">
+          <select id="liveGroup" aria-label="频道分组"><option value="">全部分组</option></select>
+          <input id="liveChannelFilter" type="search" placeholder="筛选频道…" aria-label="筛选频道" />
+          <label>播放格式 <select id="liveFormat" aria-label="直播播放格式"><option value="">自动识别</option><option value="hls">HLS</option><option value="flv">FLV</option><option value="ts">MPEG-TS</option><option value="mp4">MP4</option></select></label>
+          <span id="liveChannelCount" class="muted">0 个频道</span>
+        </div>
+        <div id="liveChannels" class="live-channels"><div class="empty">尚未读取频道清单</div></div>
+        <button id="liveMore" type="button" class="small hidden">显示更多频道</button>
+        <details class="live-raw"><summary>查看清单原文</summary><pre id="liveRaw">尚未读取</pre></details>
+      </div>
+    </section>
+  </main>
+
+  <section id="logPanel" class="log-panel collapsed">
+    <button id="logToggle" class="log-toggle">日志 / 调试 <span id="logCount"></span></button>
+    <pre id="logs"></pre>
+  </section>
+
+  <!-- 详情浮层 -->
+  <div id="detailOverlay" class="overlay hidden">
+    <div class="detail-card">
+      <button class="close" data-close="detail">×</button>
+      <div class="detail-top">
+        <img id="detailPic" alt="" />
+        <div class="detail-info">
+          <h2 id="detailName"></h2>
+          <div id="detailMeta" class="muted"></div>
+          <p id="detailContent"></p>
+        </div>
+      </div>
+      <div id="sourceTabs" class="source-tabs"></div>
+      <div id="episodes" class="episodes"></div>
+    </div>
+  </div>
+
+  <!-- 播放浮层 -->
+  <div id="playerOverlay" class="overlay hidden">
+    <div class="player-card">
+      <div class="player-head">
+        <h2 id="playerTitle">播放器</h2>
+        <div class="player-actions">
+          <a id="directLink" href="#" target="_blank" rel="noreferrer">直链</a>
+          <button class="close" data-close="player">×</button>
+        </div>
+      </div>
+      <video id="video" controls playsinline></video>
+      <div id="playerStatus" class="player-status"></div>
+    </div>
+  </div>
+
+  <div id="spiderUiOverlay" class="overlay hidden" role="dialog" aria-modal="true">
+    <div class="spider-ui-card">
+      <button id="spiderUiClose" class="close" data-close="spider-ui" aria-label="关闭">×</button>
+      <h2 id="spiderUiTitle">来源登录</h2>
+      <div id="spiderUiMessage" class="muted spider-ui-message"></div>
+      <div id="spiderUiContent" class="spider-ui-content"></div>
+      <div id="spiderUiButtons" class="spider-ui-buttons"></div>
+    </div>
+  </div>
+
+  <div id="biliCookieOverlay" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="biliCookieTitle">
+    <div class="spider-ui-card">
+      <button id="biliCookieClose" class="close" data-close="bili-cookie" aria-label="关闭">×</button>
+      <h2 id="biliCookieTitle">哔哩哔哩 Cookie</h2>
+      <p class="muted bili-cookie-note">公开视频无需登录即可播放；可选填写 Cookie 尝试更高清晰度。保存后由服务器持久化，后续播放自动使用；点击“清除”可删除服务器上保存的 Cookie。</p>
+      <label class="bili-cookie-label" for="biliCookieInput">Cookie</label>
+      <div class="bili-cookie-field">
+        <input id="biliCookieInput" type="password" spellcheck="false" autocomplete="off" maxlength="8192" placeholder="SESSDATA=…; bili_jct=…" />
+        <button id="biliCookieShow" type="button" class="small">显示</button>
+      </div>
+      <div class="spider-ui-buttons">
+        <button id="biliCookieClear" type="button">清除</button>
+        <button id="biliCookieSave" type="button" class="primary">保存</button>
+      </div>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/vendor/hls.min.js"></script>
+  <script src="/vendor/mpegts.js"></script>
+  <script src="/js/live-playlist.js?v=20261107-live-json1"></script>
+  <script src="/js/app.js?v=20261107-live-json1"></script>
+</body>
+</html>

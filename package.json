@@ -1,0 +1,39 @@
+{
+  "name": "tvbox-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TVBox / CatVod 配置与 Spider 解析链路的 Web 桥接服务",
+  "scripts": {
+    "start": "node server.js",
+    "setup:python": "node scripts/setup-python.js",
+    "build:companion": "bash companion-build/build.sh",
+    "test:guard": "node --test scripts/test-guard-jvm.js",
+    "test:native-so": "node --test scripts/test-native-so.js",
+    "test:dmox": "node scripts/test-dmox.js",
+    "test:jar-init": "node --test scripts/test-jar-init.js",
+    "test:bili": "node --test scripts/test-bili-resolver.js",
+    "test:credentials": "node --test scripts/test-credentials.js",
+    "test:http": "node --test scripts/test-http-auth.js",
+    "test:config": "node --test scripts/test-config-persistence.js",
+    "test:drpy": "node --test scripts/test-drpy-live.js",
+    "test:search": "node --test scripts/test-catalogue-search.js",
+    "test:cms": "node --test scripts/test-cms.js",
+    "test:cms:playback": "node --test scripts/test-cms-playback.js",
+    "test:python": "node --test scripts/test-python.js",
+    "test:python:playback": "node --test scripts/test-python-playback.js",
+    "test:live": "node scripts/test-live.js",
+    "test:live:proxy": "node --test scripts/test-live-proxy.js",
+    "test:live:playlist": "node --test scripts/test-live-playlist.js",
+    "test:live:debug": "node --test scripts/test-live-debug.js",
+    "test:bili:anonymous": "node scripts/test-bili-anonymous.js",
+    "test:fty": "node scripts/test-fty.js"
+  },
+  "dependencies": {
+    "acorn": "^8.19.0",
+    "mpegts.js": "^1.8.2",
+    "undici": "^6.29.1"
+  },
+  "devDependencies": {
+    "playwright": "^1.64.1"
+  }
+}

@@ -1,0 +1,4 @@
+node_modules/
+companion/dist/
+companion/jars/
+*.log
