@@ -771,9 +771,11 @@
         if (event.error) log(`聚合搜索 · ${event.site.name || event.site.key}：${event.error}`);
       } else if (event.event === 'done') {
         finished = true;
-        $('searchProgressText').textContent = `已结束 ${event.completed}/${event.total} 个来源 · 各来源第一页${event.timedOut ? ` · ${event.timedOut} 个来源超时` : ''}${event.failed > (event.timedOut || 0) ? ` · ${event.failed - (event.timedOut || 0)} 个来源失败` : ''}`;
+        $('searchProgressText').textContent = `已结束 ${event.completed}/${event.total} 个来源 · 各来源第一页${event.timedOut ? ` · ${event.timedOut} 个来源超时` : ''}${event.pending ? ` · ${event.pending} 个来源未轮到` : ''}${event.failed > (event.timedOut || 0) ? ` · ${event.failed - (event.timedOut || 0)} 个来源失败` : ''}`;
         setStatus(`聚合搜索「${wd}」：${resultCount} 条结果${event.timedOut ? ' · 已到 30 秒总超时' : ''}`, resultCount || !event.failed ? 'ok' : 'fail');
         if (!resultCount) $('grid').replaceChildren(el('div', 'empty', event.failed ? '暂无结果；部分来源搜索失败，可查看日志或重试' : '没有搜索结果'));
+      } else if (event.event === 'retest') {
+        log(`聚合搜索 · ${event.queued} 个失败/超时来源已进入后台复测队列（连续 3 次失败才会标记停用，站点配置不会删除）`);
       }
     };
     try {

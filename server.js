@@ -29,6 +29,7 @@ const { sharedTask } = require('./lib/shared-task');
 const { PythonRuntime } = require('./lib/python');
 const { CredentialStore, netdiskScope, netdiskCredential } = require('./lib/credentials');
 const { ConfigStore } = require('./lib/config-store');
+const { SiteHealthStore } = require('./lib/site-health');
 const { proxyUrl, rewriteProxyBody, isHlsPlaylist } = require('./lib/live-proxy');
 
 const ROOT = __dirname;
@@ -44,6 +45,7 @@ const JAR_CACHE = process.env.JAR_CACHE_DIR || path.join(ROOT, 'companion', 'jar
 const COMPANION_HOME = process.env.COMPANION_HOME || '';
 const credentials = new CredentialStore(path.join(COMPANION_HOME || path.join(ROOT, 'companion'), 'credentials.json'));
 const configStore = new ConfigStore(path.join(COMPANION_HOME || path.join(ROOT, 'companion'), 'config.json'));
+const siteHealth = new SiteHealthStore(path.join(COMPANION_HOME || path.join(ROOT, 'companion'), 'site-health.json'));
 const SCRIPT_CACHE = path.join(COMPANION_HOME || path.join(ROOT, 'companion'), 'scripts');
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 8787);
@@ -465,6 +467,9 @@ const state = {
   liveProxyScopes: new Map(),
   liveProxyLoads: new Map(),
   liveProxyEpoch: crypto.randomUUID(),
+  siteRetests: new Map(), // key -> Promise，复测轮任务去重
+  retestQueue: new Map(),  // key -> wd，待复测站点队列
+  retestLoop: null,        // 复测循环 Promise
 };
 
 const pythonRuntime = new PythonRuntime({
@@ -1425,6 +1430,103 @@ function healthStatus() {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* 站点健康复测（只标记，不删除站点）                                     */
+/* ------------------------------------------------------------------ */
+
+const RETEST_CONCURRENCY = Math.max(1, Number(process.env.RETEST_CONCURRENCY) || 12);
+const RETEST_SITE_TIMEOUT_MS = Math.max(1000, Number(process.env.RETEST_SITE_TIMEOUT_MS) || 12000);
+const RETEST_TOTAL_TIMEOUT_MS = Math.max(5000, Number(process.env.RETEST_TOTAL_TIMEOUT_MS) || 180000);
+
+/** 对单个站点做一次实测（与聚合搜索等价的一次搜索调用，成功即返回，失败抛错） */
+async function retestSite(site, wd, timeoutMs) {
+  await getPage(site, 'search', {
+    wd, pg: 1, quick: false, timeoutMs, deadline: Date.now() + timeoutMs, signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
+/**
+ * 一轮低速复测：并发比聚合搜索低、单站超时更长，只测给定 key 列表。
+ * 成功 → 清掉该站点的连续失败计数；失败 → strikes+1，连续达到阈值后标记 disabled。
+ * 返回里的 skippedKeys 是因本轮总时限没轮到、需要下一轮再测的站点（不计失败）。
+ */
+async function runRetestBatch(keys, wd, { concurrency = RETEST_CONCURRENCY,
+  siteTimeoutMs = RETEST_SITE_TIMEOUT_MS, totalMs = RETEST_TOTAL_TIMEOUT_MS } = {}) {
+  const deadlineAt = Date.now() + totalMs;
+  const sites = keys.map((k) => siteByKey(k)).filter(Boolean);
+  const summary = { total: sites.length, ok: 0, failed: 0, skipped: 0, disabled: 0,
+    newlyDisabled: [], skippedKeys: [], results: [] };
+  let cursor = 0;
+  const worker = async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= sites.length) return;
+      const site = sites[index];
+      if (Date.now() >= deadlineAt) { summary.skipped++; summary.skippedKeys.push(site.key); continue; }
+      const ms = Math.max(1000, Math.min(siteTimeoutMs, deadlineAt - Date.now()));
+      try {
+        await retestSite(site, wd, ms);
+        siteHealth.recordOk(site.key);
+        summary.ok++;
+        summary.results.push({ key: site.key, name: site.name, ok: true });
+      } catch (e) {
+        const rec = siteHealth.recordFail(site.key, e?.message || String(e));
+        summary.failed++;
+        if (rec?.disabled) { summary.disabled++; summary.newlyDisabled.push(site.key); }
+        summary.results.push({ key: site.key, name: site.name, ok: false,
+          error: String(e?.message || e).slice(0, 200), strikes: rec?.strikes, disabled: !!rec?.disabled });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, sites.length) }, worker));
+  return summary;
+}
+
+const RETEST_PASS_SIZE = Math.max(1, Number(process.env.RETEST_PASS_SIZE) || 120);
+
+/** 把疑似站点丢进后台复测队列（同一 key 只保留一次，已有复测循环就合并进去） */
+function queueRetest(keys, wd) {
+  if (!wd) return 0;
+  let queued = 0;
+  for (const key of keys) {
+    if (!siteByKey(key)) continue;
+    if (siteHealth.isDisabled(key)) continue; // 已禁用的站点不再自动复测，需手动 reset/retest
+    state.retestQueue.set(key, wd);
+    queued++;
+  }
+  if (queued && !state.retestLoop) {
+    state.retestLoop = (async () => {
+      try {
+        while (state.retestQueue.size) {
+          const entries = [...state.retestQueue.entries()];
+          state.retestQueue.clear();
+          const byWd = new Map();
+          for (const [key, keyword] of entries) {
+            if (!byWd.has(keyword)) byWd.set(keyword, []);
+            byWd.get(keyword).push(key);
+          }
+          for (const [keyword, list] of byWd) {
+            // 分段：一轮复测太多会把总时限耗光，剩下的留到下一段继续
+            for (let i = 0; i < list.length; i += RETEST_PASS_SIZE) {
+              const chunk = list.slice(i, i + RETEST_PASS_SIZE);
+              const summary = await runRetestBatch(chunk, keyword);
+              console.log(`[site-health] 复测「${keyword}」(${i + 1}-${i + chunk.length}/${list.length}): `
+                + `${summary.ok} 正常 / ${summary.failed} 失败 / 新增禁用 ${summary.newlyDisabled.length}`
+                + (summary.skipped ? ` / 顺延 ${summary.skipped}` : ''));
+              for (const key of summary.skippedKeys) state.retestQueue.set(key, keyword);
+            }
+          }
+        }
+      } catch (e) {
+        console.error('[site-health] 复测循环异常:', e.message || e);
+      } finally {
+        state.retestLoop = null;
+      }
+    })();
+  }
+  return queued;
+}
+
 async function handleApi(req, res, urlObj) {
   const p = urlObj.pathname;
   const body = req.method === 'POST' ? await readJsonBody(req) : {};
@@ -1552,8 +1654,53 @@ async function handleApi(req, res, urlObj) {
         searchable: s.searchable,
         loginSiteKey: s.loginSiteKey,
         loaded: s.engine === 'python' ? !!pythonRuntime.workers.get(s)?.ready : !!state.loadedSites.get(s.key)?.ok,
+        health: siteHealth.get(s.key) || null,
       })),
     });
+  }
+
+  if (p === '/api/sites/health' && req.method === 'GET') {
+    const keys = siteHealth.disabledKeys();
+    return json(res, 200, {
+      strikesThreshold: siteHealth.strikes,
+      updatedAt: siteHealth.data.updatedAt,
+      disabled: keys.map((key) => ({ key, ...siteHealth.get(key), name: siteByKey(key)?.name || '' })),
+      marked: Object.entries(siteHealth.data.sites).map(([key, r]) => ({
+        key, name: siteByKey(key)?.name || '', ...r,
+      })),
+    });
+  }
+
+  if (p === '/api/sites/health' && req.method === 'POST') {
+    // 手动操作：{ key, disabled: true|false } / { reset: true } / { resetAll: true } / { retest: [keys], wd }
+    try {
+      if (body.resetAll) { siteHealth.clear(); return json(res, 200, { ok: true, cleared: true }); }
+      if (Array.isArray(body.retest) || body.retestAll) {
+        const wd = String(body.wd || '').trim() || '庆余年';
+        const keys = body.retestAll
+          ? [...new Set([...Object.keys(siteHealth.data.sites), ...siteHealth.disabledKeys()])]
+          : body.retest.map(String);
+        if (!keys.length) return json(res, 400, { error: '没有可复测的站点' });
+        const summary = await runRetestBatch(keys, wd, {
+          concurrency: asInt(body.concurrency, RETEST_CONCURRENCY) || RETEST_CONCURRENCY,
+          siteTimeoutMs: asInt(body.siteTimeoutMs, RETEST_SITE_TIMEOUT_MS) || RETEST_SITE_TIMEOUT_MS,
+          totalMs: asInt(body.totalMs, RETEST_TOTAL_TIMEOUT_MS) || RETEST_TOTAL_TIMEOUT_MS,
+        });
+        return json(res, 200, { ok: true, wd, ...summary });
+      }
+      const key = String(body.key || '').trim();
+      if (body.reset) {
+        if (!key) return json(res, 400, { error: '缺少 key' });
+        const cleared = siteHealth.reset(key);
+        return json(res, 200, { ok: true, key, cleared });
+      }
+      if (!key) return json(res, 400, { error: '缺少 key' });
+      if (!siteByKey(key)) return json(res, 404, { error: '站点不存在: ' + key });
+      const rec = siteHealth.setDisabled(key, body.disabled !== false);
+      return json(res, 200, { ok: true, key, health: rec });
+    } catch (e) {
+      return json(res, 500, { error: e.message || String(e) });
+    }
   }
 
   if (p === '/api/resolve') {
@@ -1576,14 +1723,22 @@ async function handleApi(req, res, urlObj) {
       'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
     const heartbeat = setInterval(() => { if (!res.destroyed) res.write(': heartbeat\n\n'); }, 15000);
-    const sites = state.config.sites;
+    const allSites = state.config.sites;
+    const disabledBefore = siteHealth.disabledKeys();
+    // disabled 的站点不进聚合搜索（配置原样保留，可在 /api/sites/health 里恢复）
+    const sites = disabledBefore.length ? allSites.filter((s) => !siteHealth.isDisabled(s.key)) : allSites;
     try {
-      await aggregateSearch({ sites, wd, signal: controller.signal,
+      const result = await aggregateSearch({ sites, wd, signal: controller.signal,
         search: async (site, keyword, signal, deadline) => normalizePage(await getPage(site, 'search', {
           wd: keyword, pg: 1, quick: false, timeoutMs: 30000, signal, deadline,
         }), site),
         emit: event => { if (!res.destroyed) res.write(`data: ${JSON.stringify(event)}\n\n`); },
       });
+      // 复测轮：本轮失败/超时的站点（不含总超时没轮到的），低速重测后再决定是否标记禁用
+      if (result?.suspects?.length) {
+        const queued = queueRetest(result.suspects.map((s) => s.key), wd);
+        if (!res.destroyed) res.write(`data: ${JSON.stringify({ event: 'retest', queued, total: result.suspects.length })}\n\n`);
+      }
     } finally {
       clearInterval(heartbeat);
       res.removeListener('close', disconnect);
