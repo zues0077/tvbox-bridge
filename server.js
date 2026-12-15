@@ -1436,7 +1436,10 @@ function healthStatus() {
 
 const RETEST_CONCURRENCY = Math.max(1, Number(process.env.RETEST_CONCURRENCY) || 12);
 const RETEST_SITE_TIMEOUT_MS = Math.max(1000, Number(process.env.RETEST_SITE_TIMEOUT_MS) || 12000);
-const RETEST_TOTAL_TIMEOUT_MS = Math.max(5000, Number(process.env.RETEST_TOTAL_TIMEOUT_MS) || 180000);
+// Spider(companion) 站点：Python/Java 的 load+init 常要十多秒（例：看片狂人 init 逐个探测 7 个镜像 28s，
+// 含下载/加载本地实测 ~38s），12s/45s 都会把「本身健康但慢」的站点误判失败。默认给 90s：留足 init + 搜索。
+const RETEST_COMPANION_TIMEOUT_MS = Math.max(1000, Number(process.env.RETEST_COMPANION_TIMEOUT_MS) || 90000);
+const RETEST_TOTAL_TIMEOUT_MS = Math.max(5000, Number(process.env.RETEST_TOTAL_TIMEOUT_MS) || 400000);
 
 /** 对单个站点做一次实测（与聚合搜索等价的一次搜索调用，成功即返回，失败抛错） */
 async function retestSite(site, wd, timeoutMs) {
@@ -1445,13 +1448,20 @@ async function retestSite(site, wd, timeoutMs) {
   });
 }
 
+/** 站点该用多久的复测超时：显式传入就按传入值；
+ *  否则 Spider 站点（Python/Java）用 45s（load+init 常要 20s 以上），CMS 用 12s。 */
+function retestTimeoutFor(site, override) {
+  if (override) return override;
+  return site.usesCompanion ? RETEST_COMPANION_TIMEOUT_MS : RETEST_SITE_TIMEOUT_MS;
+}
+
 /**
  * 一轮低速复测：并发比聚合搜索低、单站超时更长，只测给定 key 列表。
  * 成功 → 清掉该站点的连续失败计数；失败 → strikes+1，连续达到阈值后标记 disabled。
  * 返回里的 skippedKeys 是因本轮总时限没轮到、需要下一轮再测的站点（不计失败）。
  */
 async function runRetestBatch(keys, wd, { concurrency = RETEST_CONCURRENCY,
-  siteTimeoutMs = RETEST_SITE_TIMEOUT_MS, totalMs = RETEST_TOTAL_TIMEOUT_MS } = {}) {
+  siteTimeoutMs = 0, totalMs = RETEST_TOTAL_TIMEOUT_MS } = {}) {
   const deadlineAt = Date.now() + totalMs;
   const sites = keys.map((k) => siteByKey(k)).filter(Boolean);
   const summary = { total: sites.length, ok: 0, failed: 0, skipped: 0, disabled: 0,
@@ -1463,7 +1473,8 @@ async function runRetestBatch(keys, wd, { concurrency = RETEST_CONCURRENCY,
       if (index >= sites.length) return;
       const site = sites[index];
       if (Date.now() >= deadlineAt) { summary.skipped++; summary.skippedKeys.push(site.key); continue; }
-      const ms = Math.max(1000, Math.min(siteTimeoutMs, deadlineAt - Date.now()));
+      const budget = retestTimeoutFor(site, siteTimeoutMs);
+      const ms = Math.max(1000, Math.min(budget, deadlineAt - Date.now()));
       try {
         await retestSite(site, wd, ms);
         siteHealth.recordOk(site.key);
@@ -1482,7 +1493,8 @@ async function runRetestBatch(keys, wd, { concurrency = RETEST_CONCURRENCY,
   return summary;
 }
 
-const RETEST_PASS_SIZE = Math.max(1, Number(process.env.RETEST_PASS_SIZE) || 120);
+// 每批 48 个：并发 12 × 最慢 90s → 4 波 ≈ 360s，配合下面 totalMs=400s 能在单批内跑完
+const RETEST_PASS_SIZE = Math.max(1, Number(process.env.RETEST_PASS_SIZE) || 48);
 
 /** 把疑似站点丢进后台复测队列（同一 key 只保留一次，已有复测循环就合并进去） */
 function queueRetest(keys, wd) {
@@ -1683,10 +1695,11 @@ async function handleApi(req, res, urlObj) {
         if (!keys.length) return json(res, 400, { error: '没有可复测的站点' });
         const summary = await runRetestBatch(keys, wd, {
           concurrency: asInt(body.concurrency, RETEST_CONCURRENCY) || RETEST_CONCURRENCY,
-          siteTimeoutMs: asInt(body.siteTimeoutMs, RETEST_SITE_TIMEOUT_MS) || RETEST_SITE_TIMEOUT_MS,
+          siteTimeoutMs: asInt(body.siteTimeoutMs, 0),
           totalMs: asInt(body.totalMs, RETEST_TOTAL_TIMEOUT_MS) || RETEST_TOTAL_TIMEOUT_MS,
         });
-        return json(res, 200, { ok: true, wd, ...summary });
+        return json(res, 200, { ok: true, wd, companionTimeoutMs: RETEST_COMPANION_TIMEOUT_MS,
+          siteTimeoutMs: RETEST_SITE_TIMEOUT_MS, ...summary });
       }
       const key = String(body.key || '').trim();
       if (body.reset) {
