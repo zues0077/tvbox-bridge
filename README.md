@@ -14,6 +14,14 @@ TVBox / CatVod 配置与 Spider 解析链路的 Web 桥接服务：读 TVBox 配
 - `lib/search.js`：聚合搜索改走有界并发池 `SEARCH_CONCURRENCY`（默认 48）+ 单站超时 `SEARCH_SITE_TIMEOUT_MS`（默认 8000 ms）。
 - `lib/python.js`：Python worker 池上限 `PY_MAX_WORKERS`（默认 12），worker 空闲回收周期 `PY_IDLE_MS`（默认 60000 ms，原 300000）。
 
+### 1b. companion 空闲回收（2026-12-16）
+
+JVM companion 一被拉起就常驻约 240 MB（heap 上限 192m + metaspace），哪怕之后几小时没有任何搜索/浏览调用也不退出。改动：
+
+- `server.js`：所有对 companion 的调用（`companionCall` / `companionGet` / 直播代理整条流）都包一层使用计数 `beginCompanionUse` / `endCompanionUse`；计数归零后按 `COMPANION_IDLE_MS`（默认 **600000 ms = 10 分钟**，设 `0` 关闭）排期回收。
+- 空闲到点后 `stopCompanion()` 杀掉 JVM，并清掉 `loadedSites` 里 Java 站点的缓存（载荷在 JVM 内存里，进程没了要重载）；Python worker 是独立进程，不受影响。下次调用 `startCompanion()` 会重新拉起（冷启动 + 首次加载站点约 5~15 s）。
+- `stopCompanion()` 立即把 `port` 清零并标 `exited`，避免 kill 到 exit 事件之间到达的请求复用即将退出的端口；`startCompanion()` 不会复用已退出进程的 `ready`。
+
 ### 2. 站点健康标记（2026-12-16）
 
 `lib/site-health.js`（`SiteHealthStore`，持久化到 `${COMPANION_HOME}/site-health.json`）：
@@ -56,6 +64,7 @@ TVBox / CatVod 配置与 Spider 解析链路的 Web 桥接服务：读 TVBox 配
 | `PYTHON_BIN` | 系统 python | Python 解释器路径（镜像 `/opt/tvbox-python/bin/python`） |
 | `PY_MAX_WORKERS` | `12` | Python worker 池上限 |
 | `PY_IDLE_MS` | `60000` | Python worker 空闲回收 |
+| `COMPANION_IDLE_MS` | `600000` | companion JVM 空闲多久后回收（`0` 关闭） |
 | `SEARCH_CONCURRENCY` | `48` | 聚合搜索并发 |
 | `SEARCH_SITE_TIMEOUT_MS` | `8000` | 聚合搜索单站超时 |
 | `RETEST_CONCURRENCY` | `12` | 站点复测并发 |

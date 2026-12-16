@@ -461,6 +461,9 @@ const state = {
   config: null,           // normalizeConfig 结果
   depotEntries: null,     // 多仓条目
   companion: null,        // { proc, port, ready, logs[] }
+  companionInFlight: 0,   // 进行中的 companion 使用数（RPC / 直播代理流）
+  companionLastUsedAt: 0, // 最后一次使用 companion 的时间戳
+  companionIdleTimer: null,
   loadedSites: new Map(), // key -> {ok, error, at}
   siteLoads: new Map(),
   jarDownloads: new Map(),
@@ -487,6 +490,15 @@ const pythonRuntime = new PythonRuntime({
 /* Companion 进程                                                      */
 /* ------------------------------------------------------------------ */
 
+/** companion 空闲回收：JVM 常驻约 240MB，无调用超过该时长就退出，下次调用由 startCompanion 重新拉起。
+ *  默认 10 分钟；设为 0 关闭回收。 */
+const COMPANION_IDLE_MS = (() => {
+  const raw = process.env.COMPANION_IDLE_MS;
+  if (raw === undefined || raw === '') return 600000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 600000;
+})();
+
 function companionLog(line) {
   const c = state.companion;
   if (!c) return;
@@ -494,10 +506,51 @@ function companionLog(line) {
   if (c.logs.length > 500) c.logs.splice(0, c.logs.length - 500);
 }
 
+/** 标记一次 companion 使用（开始）：计数 +1 并暂停空闲回收计时 */
+function beginCompanionUse() {
+  state.companionInFlight++;
+  state.companionLastUsedAt = Date.now();
+  if (state.companionIdleTimer) {
+    clearTimeout(state.companionIdleTimer);
+    state.companionIdleTimer = null;
+  }
+}
+
+/** 标记一次 companion 使用（结束）：计数归零后按空闲时长重新排期 */
+function endCompanionUse() {
+  state.companionInFlight = Math.max(0, state.companionInFlight - 1);
+  state.companionLastUsedAt = Date.now();
+  if (state.companionInFlight === 0 && state.companion?.port) scheduleCompanionIdle();
+}
+
+function scheduleCompanionIdle(delayMs = COMPANION_IDLE_MS) {
+  if (!COMPANION_IDLE_MS) return;
+  if (state.companionIdleTimer) clearTimeout(state.companionIdleTimer);
+  state.companionIdleTimer = setTimeout(releaseIdleCompanion, Math.max(1000, delayMs));
+  state.companionIdleTimer.unref?.();
+}
+
+function releaseIdleCompanion() {
+  state.companionIdleTimer = null;
+  const c = state.companion;
+  if (!c || !c.port) return;
+  if (state.companionInFlight > 0) return; // 调用结束时会重新排期
+  const idleFor = Date.now() - (state.companionLastUsedAt || c.startedAt || Date.now());
+  if (idleFor < COMPANION_IDLE_MS) { scheduleCompanionIdle(COMPANION_IDLE_MS - idleFor); return; }
+  console.log(`[companion] 空闲 ${Math.round(idleFor / 1000)}s，回收 JVM（约 240MB），下次调用时自动拉起`);
+  companionLog('[idle] 空闲回收');
+  stopCompanion();
+  // Spider 载荷加载在 JVM 内存里，进程退出后要重新加载；Python worker 是独立进程，保留其状态
+  for (const key of [...state.loadedSites.keys()]) {
+    if (siteByKey(key)?.engine !== 'python') state.loadedSites.delete(key);
+  }
+}
+
 function startCompanion() {
   const c = state.companion;
   if (c && c.port) return Promise.resolve(c.port);
-  if (c && c.ready) return c.ready;
+  // 已退出的进程（含空闲回收）不能复用其 ready，需重新 spawn
+  if (c && c.ready && !c.exited) return c.ready;
   if (!fs.existsSync(COMPANION_JAR)) {
     return Promise.reject(new Error(`companion jar 不存在: ${COMPANION_JAR}，请先运行 companion-build/build.sh`));
   }
@@ -511,7 +564,7 @@ function startCompanion() {
     '-jar', COMPANION_JAR, '--port=0',
   ], { cwd: COMPANION_DIST, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
 
-  const comp = { proc, port: 0, ready: null, logs: [], startedAt: Date.now(), lastError: '' };
+  const comp = { proc, port: 0, ready: null, logs: [], startedAt: Date.now(), lastError: '', exited: false };
   state.companion = comp;
 
   comp.ready = new Promise((resolve, reject) => {
@@ -528,6 +581,8 @@ function startCompanion() {
       if (m) {
         clearTimeout(timer);
         comp.port = Number(m[1]);
+        state.companionLastUsedAt = Date.now();
+        if (state.companionInFlight === 0) scheduleCompanionIdle();
         resolve(comp.port);
       }
     });
@@ -540,6 +595,7 @@ function startCompanion() {
     proc.on('exit', (code) => {
       clearTimeout(timer);
       comp.port = 0;
+      comp.exited = true;
       comp.lastError = comp.lastError || `companion exited (${code})`;
       companionLog(`[exit] code=${code}`);
       reject(new Error(comp.lastError));
@@ -556,21 +612,29 @@ function startCompanion() {
 }
 
 function stopCompanion() {
+  if (state.companionIdleTimer) {
+    clearTimeout(state.companionIdleTimer);
+    state.companionIdleTimer = null;
+  }
   const c = state.companion;
   if (!c || !c.proc) return;
+  // 立即标记为已退出，避免 kill 到 exit 事件之间到达的调用复用这个即将退出的端口
+  c.port = 0;
+  c.exited = true;
   const proc = c.proc;
   try { proc.kill(); } catch {}
 }
 
 function companionCall(urlPath, body, timeoutMs = 150000, signal) {
   if (!state.companion || !state.companion.port) throw new Error('companion 未运行');
+  signal?.throwIfAborted();
+  beginCompanionUse();
   const base = `http://127.0.0.1:${state.companion.port}`;
   const rpcId = signal || urlPath.startsWith('/spider/') ? crypto.randomUUID() : undefined;
   const cancel = () => {
     fetch(base + '/spider/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rpcId }), signal: AbortSignal.timeout(3000) }).catch(() => {});
   };
-  signal?.throwIfAborted();
   signal?.addEventListener('abort', cancel, { once: true });
   return fetch(base + urlPath, {
     method: 'POST',
@@ -582,11 +646,15 @@ function companionCall(urlPath, body, timeoutMs = 150000, signal) {
     let data;
     try { data = JSON.parse(txt); } catch { data = { code: -99, error: txt.slice(0, 500) }; }
     return { status: r.status, data };
-  }).finally(() => signal?.removeEventListener('abort', cancel));
+  }).finally(() => {
+    signal?.removeEventListener('abort', cancel);
+    endCompanionUse();
+  });
 }
 
 function companionGet(urlPath, query = {}, timeoutMs = 35000) {
   if (!state.companion || !state.companion.port) throw new Error('companion 未运行');
+  beginCompanionUse();
   const url = new URL(`http://127.0.0.1:${state.companion.port}${urlPath}`);
   for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value));
   return fetch(url, { signal: AbortSignal.timeout(timeoutMs) }).then(async (r) => {
@@ -594,7 +662,7 @@ function companionGet(urlPath, query = {}, timeoutMs = 35000) {
     let data;
     try { data = JSON.parse(txt); } catch { data = { code: -99, error: txt.slice(0, 500) }; }
     return { status: r.status, data };
-  });
+  }).finally(() => endCompanionUse());
 }
 
 /* ------------------------------------------------------------------ */
@@ -958,8 +1026,12 @@ async function handleLiveProxy(req, res, params) {
   const disconnect = () => controller.abort();
   res.on('close', disconnect);
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(240000)]);
+  // 直播代理在整条流生命周期内直接走 companion 的端口，期间禁止空闲回收
+  let holdingCompanion = false;
   try {
     await startCompanion();
+    beginCompanionUse();
+    holdingCompanion = true;
     signal.throwIfAborted();
     if (scope.companion !== state.companion || !scope.port) {
       await sharedTask(state.liveProxyLoads, scope, async loadSignal => {
@@ -1025,6 +1097,7 @@ async function handleLiveProxy(req, res, params) {
     throw new HttpError(502, '直播代理解析失败', { detail: e.message });
   } finally {
     res.removeListener('close', disconnect);
+    if (holdingCompanion) endCompanionUse();
   }
 }
 
